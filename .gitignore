@@ -1,0 +1,44 @@
+# Godot 4+ 相关
+.godot/
+/android/
+
+# .NET / C# 构建输出
+bin/
+obj/
+*.user
+*.suo
+*.cache
+
+# 构建日志
+build.log
+build_err.log
+build_errors.json
+build_errors.txt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+.eggs/
+*.egg
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.sln.DotSettings*
+
+# 操作系统
+Thumbs.db
+.DS_Store
+
+# 参考/反编译代码（不应上传）
+.参考/
+
+# 导出相关
+export_presets.cfg
+*.pck
