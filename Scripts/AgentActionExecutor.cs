@@ -81,7 +81,7 @@ public static class AgentActionExecutor
         Godot.Callable.From((Action)(() => ProcessCommand(json))).CallDeferred();
     }
 
-    public static void ScheduleStatePushSequence(bool includeDeferredPush = true, int processFrames = 0, double? timerDelaySeconds = null)
+    public static void ScheduleStatePushSequence(bool includeDeferredPush = true, int processFrames = 0, params double[] timerDelaySeconds)
     {
         int sequenceId = ++_scheduledStatePushSequence;
 
@@ -96,7 +96,7 @@ public static class AgentActionExecutor
             })).CallDeferred();
         }
 
-        if (processFrames > 0 || timerDelaySeconds.HasValue)
+        if (processFrames > 0 || timerDelaySeconds.Length > 0)
         {
             _ = RunScheduledStatePushSequenceAsync(sequenceId, processFrames, timerDelaySeconds);
         }
@@ -163,7 +163,7 @@ public static class AgentActionExecutor
         return _scheduledUiUpdateSequences.TryGetValue(key, out var current) && current == sequenceId;
     }
 
-    private static async Task RunScheduledStatePushSequenceAsync(int sequenceId, int processFrames, double? timerDelaySeconds)
+    private static async Task RunScheduledStatePushSequenceAsync(int sequenceId, int processFrames, double[] timerDelays)
     {
         var tree = Engine.GetMainLoop() as SceneTree;
         if (tree == null)
@@ -178,17 +178,64 @@ public static class AgentActionExecutor
             {
                 return;
             }
-            PushCurrentState();
         }
 
-        if (timerDelaySeconds.HasValue)
+        foreach (var delaySec in timerDelays)
         {
-            await tree.ToSignal(tree.CreateTimer(timerDelaySeconds.Value), SceneTreeTimer.SignalName.Timeout);
+            await tree.ToSignal(tree.CreateTimer(delaySec), SceneTreeTimer.SignalName.Timeout);
+            if (sequenceId != _scheduledStatePushSequence)
+            {
+                return;
+            }
+
+            await WaitForCombatQueue(tree, sequenceId);
             if (sequenceId != _scheduledStatePushSequence)
             {
                 return;
             }
             PushCurrentState();
+        }
+
+        if (timerDelays.Length == 0)
+        {
+            await WaitForCombatQueue(tree, sequenceId);
+            if (sequenceId != _scheduledStatePushSequence)
+            {
+                return;
+            }
+            PushCurrentState();
+        }
+    }
+
+    private static async Task WaitForCombatQueue(SceneTree tree, int sequenceId)
+    {
+        if (CombatManager.Instance != null && CombatManager.Instance.IsInProgress)
+        {
+            for (int waitTry = 0; waitTry < 15; waitTry++)
+            {
+                bool isBusy = false;
+                var queueSync = RunManager.Instance?.ActionQueueSynchronizer;
+                if (queueSync != null)
+                {
+                    var queueSetObj = GetMemberValue(queueSync, "_actionQueueSet");
+                    if (queueSetObj != null)
+                    {
+                        var isEmptyObj = GetMemberValue(queueSetObj, "IsEmpty");
+                        if (isEmptyObj is bool isEmpty && !isEmpty)
+                        {
+                            isBusy = true;
+                        }
+                    }
+                }
+                
+                if (!isBusy) break;
+
+                await tree.ToSignal(tree.CreateTimer(0.1), SceneTreeTimer.SignalName.Timeout);
+                if (sequenceId != _scheduledStatePushSequence)
+                {
+                    return;
+                }
+            }
         }
     }
 
@@ -452,7 +499,6 @@ public static class AgentActionExecutor
                 WebSocketManager.Instance.BroadcastMessage(JsonSerializer.Serialize(mState));
             }
         }
-
         // 战斗状态同步：每次执行完指令后推送最新战斗信息
         if (CombatManager.Instance != null && CombatManager.Instance.IsInProgress)
         {
@@ -464,6 +510,7 @@ public static class AgentActionExecutor
                 {
                     var combatData = BuildCombatStateJson(combatState, player, "COMBAT_STATE_UPDATED");
                     WebSocketManager.Instance.BroadcastMessage(JsonSerializer.Serialize(combatData));
+                    return;
                 }
             }
         }
@@ -599,9 +646,9 @@ public static class AgentActionExecutor
             genericActions.Add(RegisterGenericUiNode(leftmostBackNode, "返回"));
         }
 
-        if (TryFindEnabledButton(screen, "ConfirmButton", "UI/ConfirmButton", "%ConfirmButton", "ProceedButton", "UI/ProceedButton"))
+        if (TryFindEnabledButton(screen, "ConfirmButton", "UI/ConfirmButton", "%ConfirmButton", "ProceedButton", "UI/ProceedButton", "SelectModeConfirmButton", "%SelectModeConfirmButton", "_selectModeConfirmButton"))
         {
-            var confirmNode = FindFirstInteractiveNodeByName(screen, "ConfirmButton", "ProceedButton");
+            var confirmNode = FindFirstInteractiveNodeByName(screen, "ConfirmButton", "ProceedButton", "SelectModeConfirmButton", "_selectModeConfirmButton");
             if (confirmNode != null)
             {
                 genericActions.Add(RegisterGenericUiNode(confirmNode, "确认"));
@@ -748,26 +795,50 @@ public static class AgentActionExecutor
         return clickablePoints.ToArray();
     }
 
-    private static bool TryBuildCardSelectionStateFromUi(Node root, out object state)
+    private static Node[]? GetActiveCardSelectionHolders(Node root, out List<object> cardItems)
     {
+        cardItems = new List<object>();
         foreach (var node in EnumerateNodeTree(root))
         {
-            if (node is not Control control || !control.Visible) continue;
-
+            if (node is Control control && (!control.Visible || !control.IsVisibleInTree())) continue;
+            if (node is Node3D node3D && (!node3D.Visible || !node3D.IsVisibleInTree())) continue;
+            
+            // (Moved NPlayerHand exclusion logic into FindCardHolders to prevent bypass)
             var cardHolders = FindCardHolders(node).ToArray();
             if (cardHolders.Length == 0) continue;
 
-            var cardItems = new List<object>();
+            var validHolders = new List<Node>();
             for (int i = 0; i < cardHolders.Length; i++)
             {
                 var cardData = GetCardDataFromHolder(cardHolders[i], i);
                 if (cardData != null)
                 {
                     cardItems.Add(cardData);
+                    validHolders.Add(cardHolders[i]);
                 }
             }
 
-            if (cardItems.Count == 0) continue;
+            if (validHolders.Count == 0) continue;
+            return validHolders.ToArray();
+        }
+        return null;
+    }
+
+    private static Node[]? GetActiveCardSelectionHolders(Node root)
+    {
+        return GetActiveCardSelectionHolders(root, out _);
+    }
+
+    private static bool TryBuildCardSelectionStateFromUi(Node root, out object state)
+    {
+        var validHolders = GetActiveCardSelectionHolders(root, out var cardItems);
+        if (validHolders != null)
+        {
+            var node = validHolders[0].GetParent(); // Estimate the container node
+            while (node != null && node is not Control) node = node.GetParent();
+            if (node == null) node = root;
+
+            var cardHolders = validHolders;
 
             _genericUiActions.Clear();
             var genericActions = new List<GenericUiActionEntry>();
@@ -784,51 +855,16 @@ public static class AgentActionExecutor
                     return TryActivateCardHolder(holder);
                 }));
             }
-            if (FindFirstInteractiveNodeByName(node, "SkipButton") is { } skipNode)
-            {
-                genericActions.Add(RegisterGenericUiNode(skipNode, "跳过"));
-            }
-
-            if (!TryAddKnownCardSelectionControls(node, root, cardHolders, genericActions, selectionContext))
-            {
-                if (FindCardSelectionSideControl(root, cardHolders, preferRight: false) is { } leftmostBackNode)
-                {
-                    genericActions.Add(RegisterGenericUiCallback("返回", () =>
-                    {
-                        BroadcastInfoLog("event", $"取消{selectionContext}");
-                        return TryActivateRegisteredNode(leftmostBackNode);
-                    }));
-                }
-
-                if (FindFirstInteractiveNodeByName(node, "ConfirmButton", "ProceedButton") is { } confirmNode)
-                {
-                    genericActions.Add(RegisterGenericUiCallback("确认", () =>
-                    {
-                        BroadcastInfoLog("event", $"确认{selectionContext}");
-                        return TryActivateRegisteredNode(confirmNode);
-                    }));
-                }
-                else if (FindCardSelectionSideControl(root, cardHolders, preferRight: true) is { } rightmostConfirmNode)
-                {
-                    genericActions.Add(RegisterGenericUiCallback("确认", () =>
-                    {
-                        BroadcastInfoLog("event", $"确认{selectionContext}");
-                        return TryActivateRegisteredNode(rightmostConfirmNode);
-                    }));
-                }
-            }
-
             var cardSelectionOptions = new List<string>();
             for (int i = 0; i < cardItems.Count; i++)
             {
                 cardSelectionOptions.Add($"card_select {i}");
             }
-            if (FindFirstInteractiveNodeByName(node, "SkipButton") != null)
+            if (FindFirstInteractiveNodeByName(root, "SkipButton", "CancelButton", "Cancel", "Close", "CloseButton", "ReturnButton", "BackButton") != null)
             {
                 cardSelectionOptions.Add("card_skip");
             }
-            if (FindFirstInteractiveNodeByName(node, "ConfirmButton", "ProceedButton") != null
-                || FindCardSelectionSideControl(root, cardHolders, preferRight: true) != null)
+            if (FindFirstInteractiveNodeByName(root, "ConfirmButton", "ProceedButton", "Confirm", "SelectModeConfirmButton") != null)
             {
                 cardSelectionOptions.Add("card_confirm");
             }
@@ -847,67 +883,7 @@ public static class AgentActionExecutor
         return false;
     }
 
-    private static bool TryAddKnownCardSelectionControls(Node node, Node root, Node[] cardHolders, List<GenericUiActionEntry> genericActions, string selectionContext)
-    {
-        var addedAny = false;
 
-        if (node is NDeckUpgradeSelectScreen upgradeScreen)
-        {
-            var singlePreview = upgradeScreen.GetNodeOrNull<Control>("%UpgradeSinglePreviewContainer");
-            var multiPreview = upgradeScreen.GetNodeOrNull<Control>("%UpgradeMultiPreviewContainer");
-            if (singlePreview?.Visible == true)
-            {
-                addedAny |= TryRegisterCardSelectionControl(singlePreview.GetNodeOrNull<Node>("Cancel"), "返回", $"取消{selectionContext}", genericActions);
-                addedAny |= TryRegisterCardSelectionControl(singlePreview.GetNodeOrNull<Node>("Confirm"), "确认", $"确认{selectionContext}", genericActions);
-                return addedAny;
-            }
-
-            if (multiPreview?.Visible == true)
-            {
-                addedAny |= TryRegisterCardSelectionControl(multiPreview.GetNodeOrNull<Node>("Cancel"), "返回", $"取消{selectionContext}", genericActions);
-                addedAny |= TryRegisterCardSelectionControl(multiPreview.GetNodeOrNull<Node>("Confirm"), "确认", $"确认{selectionContext}", genericActions);
-                return addedAny;
-            }
-
-            addedAny |= TryRegisterCardSelectionControl(upgradeScreen.GetNodeOrNull<Node>("%Close"), "返回", $"取消{selectionContext}", genericActions);
-            return addedAny;
-        }
-
-        if (node is NDeckTransformSelectScreen transformScreen)
-        {
-            var preview = transformScreen.GetNodeOrNull<Control>("%PreviewContainer");
-            if (preview?.Visible == true)
-            {
-                addedAny |= TryRegisterCardSelectionControl(preview.GetNodeOrNull<Node>("Cancel"), "返回", $"取消{selectionContext}", genericActions);
-                addedAny |= TryRegisterCardSelectionControl(preview.GetNodeOrNull<Node>("Confirm"), "确认", $"确认{selectionContext}", genericActions);
-                return addedAny;
-            }
-
-            addedAny |= TryRegisterCardSelectionControl(transformScreen.GetNodeOrNull<Node>("%Close"), "返回", $"取消{selectionContext}", genericActions);
-            addedAny |= TryRegisterCardSelectionControl(transformScreen.GetNodeOrNull<Node>("Confirm"), "确认", $"确认{selectionContext}", genericActions);
-            return addedAny;
-        }
-
-        var addedBack = false;
-        var addedConfirm = false;
-
-        if (FindFirstInteractiveNodeByName(node, "ConfirmButton", "ProceedButton") is { } directConfirmNode)
-        {
-            addedConfirm = TryRegisterCardSelectionControl(directConfirmNode, "确认", $"确认{selectionContext}", genericActions);
-        }
-
-        if (FindCardSelectionSideControl(root, cardHolders, preferRight: false) is { } leftmostBackNode)
-        {
-            addedBack = TryRegisterCardSelectionControl(leftmostBackNode, "返回", $"取消{selectionContext}", genericActions);
-        }
-
-        if (!addedConfirm && FindCardSelectionSideControl(root, cardHolders, preferRight: true) is { } rightmostConfirmNode)
-        {
-            addedConfirm = TryRegisterCardSelectionControl(rightmostConfirmNode, "确认", $"确认{selectionContext}", genericActions);
-        }
-
-        return addedBack || addedConfirm;
-    }
 
     private static bool TryRegisterCardSelectionControl(Node? node, string label, string logText, List<GenericUiActionEntry> genericActions)
     {
@@ -961,11 +937,50 @@ public static class AgentActionExecutor
 
     private static IEnumerable<Node> FindCardHolders(Node root)
     {
+        var playerHand = MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand.Instance;
+        bool isHandInPlayMode = false;
+        if (playerHand != null && GodotObject.IsInstanceValid(playerHand) && playerHand.IsInsideTree())
+        {
+            string handMode = GetMemberValue(playerHand, "Mode", "CurrentMode")?.ToString() ?? "";
+            isHandInPlayMode = string.Equals(handMode, "Play", StringComparison.OrdinalIgnoreCase) || string.Equals(handMode, "None", StringComparison.OrdinalIgnoreCase);
+        }
+
         foreach (var child in EnumerateNodeTree(root))
         {
-            if (child is NGridCardHolder holder && holder.IsVisibleInTree())
+            if (child is Control control && (!control.Visible || !control.IsVisibleInTree())) continue;
+            if (child is Node3D node3D && (!node3D.Visible || !node3D.IsVisibleInTree())) continue;
+
+            if (isHandInPlayMode && playerHand != null)
             {
-                yield return holder;
+                if (child == playerHand || playerHand.IsAncestorOf(child))
+                {
+                    continue;
+                }
+            }
+
+            // 传统的网格持有者或通用卡牌持有者
+            if (child is NGridCardHolder gridHolder)
+            {
+                yield return gridHolder;
+                continue;
+            }
+
+            if (child is NCardHolder cardHolder)
+            {
+                yield return cardHolder;
+                continue;
+            }
+
+            // 尝试通过名称或类型特征寻找其他卡牌容器 (如 HandCardSelectScreen 中的容器)
+            var nodeName = child.Name.ToString();
+            if (nodeName.Contains("CardHolder", StringComparison.OrdinalIgnoreCase) ||
+                nodeName.Contains("CardContainer", StringComparison.OrdinalIgnoreCase) ||
+                nodeName.EndsWith("CardSlot", StringComparison.OrdinalIgnoreCase))
+            {
+                if (GetRenderedCardNode(child) != null || GetMemberValue(child, "Card", "CardModel") != null)
+                {
+                    yield return child;
+                }
             }
         }
     }
@@ -1733,7 +1748,11 @@ public static class AgentActionExecutor
                 continue;
             }
 
-            if (text.Contains("选择") && (text.Contains("升级") || text.Contains("变化") || text.Contains("变换") || text.Contains("移除")))
+            if (text.Contains("选择") && (text.Contains("升级") || text.Contains("变化") || text.Contains("变换") || text.Contains("移除") || text.Contains("丢弃") || text.Contains("丢牌") || text.Contains("消耗")))
+            {
+                return text;
+            }
+            if (text.Contains("丢弃") || text.Contains("丢牌") || text.Contains("选择一张牌") || text.Contains("选择卡牌"))
             {
                 return text;
             }
@@ -1760,6 +1779,14 @@ public static class AgentActionExecutor
         else if (contextText.Contains("变化") || contextText.Contains("变换"))
         {
             BroadcastInfoLog("event", $"已选择变化牌: {cardName}");
+        }
+        else if (contextText.Contains("丢弃") || contextText.Contains("丢牌"))
+        {
+            BroadcastInfoLog("event", $"已选择丢弃牌: {cardName}");
+        }
+        else if (contextText.Contains("消耗") || contextText.Contains("移除"))
+        {
+            BroadcastInfoLog("event", $"已选择移除牌: {cardName}");
         }
         else
         {
@@ -2211,9 +2238,10 @@ public static class AgentActionExecutor
 
     private static Control? FindCardSelectionSideControl(Node root, Node[] cardHolders, bool preferRight)
     {
+        var excludedNames = new[] { "Pile", "Deck", "EndTurn", "View", "TopPanel", "BottomPanel" };
         if (cardHolders.Length == 0)
         {
-            return preferRight ? FindRightmostInteractiveControl(root) : FindLeftmostInteractiveControl(root);
+            return preferRight ? FindRightmostInteractiveControl(root, excludedNames) : FindLeftmostInteractiveControl(root, excludedNames);
         }
 
         var minCardX = cardHolders.OfType<Control>().Min(holder => holder.GlobalPosition.X);
@@ -2223,6 +2251,7 @@ public static class AgentActionExecutor
             .OfType<Control>()
             .Where(control => control.Visible && control.IsVisibleInTree())
             .Where(IsGenericUiCandidate)
+            .Where(control => !excludedNames.Any(en => control.Name.ToString().Contains(en, StringComparison.OrdinalIgnoreCase)))
             .Where(control => !cardHolders.Contains(control))
             .Where(control => !cardHolders.Any(holder => IsDescendantOf(control, holder)))
             .Where(control =>
@@ -2385,163 +2414,6 @@ public static class AgentActionExecutor
         return false;
     }
 
-    private static IEnumerable<object?[]> BuildPotionInvocationArgumentSets(MegaCrit.Sts2.Core.Entities.Players.Player player, Creature? target)
-    {
-        var playerCombatState = player.PlayerCombatState;
-        var playerCreature = player.Creature;
-        var candidates = new List<object?[]>();
-
-        if (target != null)
-        {
-            candidates.Add(new object?[] { target });
-            if (playerCreature != null)
-            {
-                candidates.Add(new object?[] { playerCreature, target });
-            }
-
-            candidates.Add(new object?[] { player, target });
-            if (playerCombatState != null)
-            {
-                candidates.Add(new object?[] { playerCombatState, target });
-            }
-        }
-
-        if (playerCreature != null)
-        {
-            candidates.Add(new object?[] { playerCreature });
-        }
-
-        candidates.Add(new object?[] { player });
-        if (playerCombatState != null)
-        {
-            candidates.Add(new object?[] { playerCombatState });
-        }
-
-        candidates.Add(Array.Empty<object?>());
-
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var args in candidates)
-        {
-            var key = string.Join("|", args.Select(arg => arg?.GetType().FullName ?? "null"));
-            if (seen.Add(key))
-            {
-                yield return args;
-            }
-        }
-    }
-
-    private static bool TryExecutePotionViaReflection(object entry, object potion, MegaCrit.Sts2.Core.Entities.Players.Player player, Creature? target)
-    {
-        var methodNames = new[]
-        {
-            "OnTryUseWrapper",
-            "TryUseWrapper",
-            "TryUse",
-            "UsePotion",
-            "UsePotionOnTarget",
-            "Use",
-            "TryDrink",
-            "Drink",
-            "Consume"
-        };
-
-        foreach (var args in BuildPotionInvocationArgumentSets(player, target))
-        {
-            if (TryInvokeMethodRespectingResult(entry, methodNames, args))
-            {
-                return true;
-            }
-
-            if (TryInvokeMethodRespectingResult(potion, methodNames, args))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool TryEnqueuePotionAction(object entry, object potion, MegaCrit.Sts2.Core.Entities.Players.Player player, Creature? target)
-    {
-        var playerCreature = player.Creature;
-        return EnqueueReflectedAction("UsePotionAction", entry, target)
-            || EnqueueReflectedAction("UsePotionAction", player, entry, target)
-            || EnqueueReflectedAction("UsePotionAction", potion, target)
-            || EnqueueReflectedAction("UsePotionAction", player, potion, target)
-            || EnqueueReflectedAction("UsePotionAction", entry)
-            || EnqueueReflectedAction("UsePotionAction", player, entry)
-            || EnqueueReflectedAction("UsePotionAction", potion)
-            || EnqueueReflectedAction("UsePotionAction", player, potion)
-            || (playerCreature != null && EnqueueReflectedAction("UsePotionAction", playerCreature, potion, target))
-            || EnqueueReflectedAction("DrinkPotionAction", entry, target)
-            || EnqueueReflectedAction("DrinkPotionAction", player, entry, target)
-            || EnqueueReflectedAction("DrinkPotionAction", potion, target)
-            || EnqueueReflectedAction("DrinkPotionAction", player, potion, target)
-            || EnqueueReflectedAction("DrinkPotionAction", entry)
-            || EnqueueReflectedAction("DrinkPotionAction", player, entry)
-            || EnqueueReflectedAction("DrinkPotionAction", potion)
-            || EnqueueReflectedAction("DrinkPotionAction", player, potion);
-    }
-
-    private static string BuildActionFailureMessage(string actionName)
-    {
-        return actionName switch
-        {
-            "ui_click" => "当前交互已失效或页面已变化，已刷新当前页面动作",
-            "combat_use_potion" => "药水未能使用，可能当前不可用、目标不合法，或战斗页面已变化",
-            "reward_proceed" => "当前页面没有可继续的按钮",
-            "card_confirm" or "card_skip" or "card_select" => "当前选牌界面已变化，已刷新可用操作",
-            _ => "未找到可执行的目标控件"
-        };
-    }
-
-    private static bool EnqueueReflectedAction(string typeName, params object?[] ctorArgs)
-    {
-        var assembly = typeof(CombatState).Assembly;
-        var actionType = assembly.GetTypes().FirstOrDefault(t => t.Name == typeName);
-        if (actionType == null) return false;
-
-        foreach (var ctor in actionType.GetConstructors())
-        {
-            var parameters = ctor.GetParameters();
-            if (parameters.Length != ctorArgs.Length) continue;
-
-            var invocationArgs = new object?[ctorArgs.Length];
-            var match = true;
-            for (int i = 0; i < parameters.Length; i++)
-            {
-                var arg = ctorArgs[i];
-                if (arg == null)
-                {
-                    invocationArgs[i] = null;
-                    continue;
-                }
-
-                if (!parameters[i].ParameterType.IsInstanceOfType(arg))
-                {
-                    match = false;
-                    break;
-                }
-
-                invocationArgs[i] = arg;
-            }
-
-            if (!match) continue;
-
-            var actionInstance = ctor.Invoke(invocationArgs);
-            var queue = RunManager.Instance?.ActionQueueSynchronizer;
-            if (queue == null) return false;
-
-            var requestEnqueue = queue.GetType().GetMethods().FirstOrDefault(m =>
-                m.Name == "RequestEnqueue" && m.GetParameters().Length == 1);
-            if (requestEnqueue == null) return false;
-
-            requestEnqueue.Invoke(queue, new[] { actionInstance });
-            return true;
-        }
-
-        return false;
-    }
 
     public static object BuildCombatStateJson(CombatState state, MegaCrit.Sts2.Core.Entities.Players.Player player, string eventType)
     {
@@ -2827,7 +2699,7 @@ public static class AgentActionExecutor
                     case "menu_unready": actionSucceeded = ExecuteMenuUnready(); break;
                     case "combat_play_card": 
                         uint? targetIdVal = rootObj.TryGetProperty("target_id", out JsonElement tNode) && tNode.ValueKind == JsonValueKind.Number ? tNode.GetUInt32() : null;
-                        ExecuteCombatPlayCard(rootObj.GetProperty("card_id").GetString() ?? "", targetIdVal); break;
+                        actionSucceeded = ExecuteCombatPlayCard(rootObj.GetProperty("card_id").GetString() ?? "", targetIdVal); break;
                     case "combat_use_potion":
                         uint? potionTargetId = rootObj.TryGetProperty("target_id", out JsonElement potionTargetNode) && potionTargetNode.ValueKind == JsonValueKind.Number ? potionTargetNode.GetUInt32() : null;
                         actionSucceeded = rootObj.TryGetProperty("potion_index", out JsonElement potionIdxNode) && ExecuteCombatUsePotion(potionIdxNode.GetInt32(), potionTargetId); break;
@@ -2839,9 +2711,20 @@ public static class AgentActionExecutor
                     case "reward_take_all": ExecuteRewardTakeAll(); break;
                     case "reward_proceed": actionSucceeded = ExecuteRewardProceed(); break;
                     case "treasure_relic_select": if (rootObj.TryGetProperty("index", out JsonElement trIdx)) ExecuteTreasureRelicSelect(trIdx.GetInt32()); break;
-                    case "card_select": actionSucceeded = rootObj.TryGetProperty("index", out JsonElement csIdx) && ExecuteCardSelect(csIdx.GetInt32()); break;
-                    case "card_skip": actionSucceeded = ExecuteCardSkip(); break;
-                    case "card_confirm": actionSucceeded = ExecuteCardConfirm(); break;
+                    case "card_select": 
+                        if (rootObj.TryGetProperty("index", out JsonElement csIdx)) {
+                            actionSucceeded = ExecuteCardSelect(csIdx.GetInt32());
+                            if (actionSucceeded) BroadcastInfoLog("combat", $"卡牌选择状态已切换 (索引 {csIdx.GetInt32()})");
+                        } else { actionSucceeded = false; }
+                        break;
+                    case "card_skip": 
+                        actionSucceeded = ExecuteCardSkip(); 
+                        if (actionSucceeded) BroadcastInfoLog("combat", "操作已跳过/取消");
+                        break;
+                    case "card_confirm": 
+                        actionSucceeded = ExecuteCardConfirm(); 
+                        if (actionSucceeded) BroadcastInfoLog("combat", "卡牌选择/丢弃操作已确认，等待游戏结算");
+                        break;
                 }
                 WebSocketManager.Instance.BroadcastMessage(JsonSerializer.Serialize(new
                 {
@@ -2850,10 +2733,20 @@ public static class AgentActionExecutor
                     action = actName,
                     message = actionSucceeded ? "" : BuildActionFailureMessage(actName)
                 }));
+                double delay1 = actName == "refresh_state" ? 0 : (actName == "card_confirm" ? 1.5 : (actName.StartsWith("card_") ? 0.85 : 0.15));
+                List<double> delays = new List<double>();
+                if (actName != "refresh_state") delays.Add(delay1);
+
+                if (actName == "card_confirm" || actName == "combat_play_card" || actName == "reward_proceed" || actName == "ui_click")
+                {
+                    // Fallback to ensure we catch UI mode changes that take >1.5 seconds to animate (ui_click uses 3.0 fallback because it might be a confirm button)
+                    delays.Add(3.0);
+                }
+
                 ScheduleStatePushSequence(
                     includeDeferredPush: true,
                     processFrames: actionSucceeded ? 1 : 2,
-                    timerDelaySeconds: actName == "refresh_state" ? null : 0.15);
+                    delays.ToArray());
             }
         }
         catch (Exception ex) { Log.Error($"Cmd exe error: {ex.Message}"); }
@@ -2953,18 +2846,40 @@ public static class AgentActionExecutor
     }
     private static void ExecuteMainMenuButton(string name) => CurrentMainMenu?.GetNodeOrNull<NClickableControl>($"MainMenuTextButtons/{name}")?.ForceClick();
 
-    private static void ExecuteCombatPlayCard(string cardIdStr, uint? tId)
+    private static string BuildActionFailureMessage(string actionName)
+    {
+        return actionName switch
+        {
+            "ui_click" => "当前交互已失效或页面已变化，已刷新当前页面动作",
+            "combat_use_potion" => "药水未能使用，可能当前不可用、目标不合法，或战斗页面已变化",
+            "reward_proceed" => "当前页面没有可继续的按钮",
+            "card_confirm" or "card_skip" or "card_select" => "当前选牌界面已变化，已刷新可用操作",
+            "combat_play_card" => "未能成功出牌，可能能量不足、不满足使用条件，或卡牌/目标不存在",
+            _ => "未找到可执行的目标控件"
+        };
+    }
+
+    private static bool ExecuteCombatPlayCard(string cardIdStr, uint? tId)
     {
         var cState = CombatManager.Instance.DebugOnlyGetState();
-        if (cState == null) return;
+        if (cState == null) return false;
         var mePlayer = LocalContext.GetMe(cState);
-        if (mePlayer?.PlayerCombatState == null) return;
+        if (mePlayer?.PlayerCombatState == null) return false;
         var cardToPlay = mePlayer.PlayerCombatState.Hand.Cards.FirstOrDefault(c => c.Id.Entry == cardIdStr);
-        if (cardToPlay == null) return;
+        if (cardToPlay == null) return false;
+        
+        if (!cardToPlay.CanPlay(out var reason, out var preventer))
+        {
+            var rLabel = PatchUtils.NormalizeGameText(SafeGetFormattedText(reason.ToString()));
+            BroadcastInfoLog("combat", $"无法打出 {cardToPlay.Title}: {rLabel}");
+            return false;
+        }
+
         var monsterTarget = tId.HasValue ? cState.GetCreature(tId.Value) : null;
         var targetLabel = GetCreatureLabel(monsterTarget);
         BroadcastInfoLog("combat", $"打出卡牌: {cardToPlay.Title} -> {targetLabel}");
         RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new PlayCardAction(cardToPlay, monsterTarget));
+        return true;
     }
 
     private static bool ExecuteCombatUsePotion(int potionIndex, uint? targetId)
@@ -2976,7 +2891,6 @@ public static class AgentActionExecutor
         if (mePlayer == null) return false;
 
         var potionEntries = GetCombatPotionEntries(mePlayer);
-
         if (potionIndex < 0 || potionIndex >= potionEntries.Length) return false;
 
         var entry = potionEntries[potionIndex];
@@ -2992,21 +2906,34 @@ public static class AgentActionExecutor
         {
             target = mePlayer.Creature;
         }
+        
         var potionName = PatchUtils.NormalizeGameText(SafeGetFormattedText(GetMemberValue(potion, "Title", "Name")));
+        var potionIdObj = GetMemberValue(potion, "Id");
+        var potionEntryId = GetMemberValue(potionIdObj, "Entry")?.ToString() ?? potionIdObj?.ToString() ?? "unknown_potion";
         var targetLabel = GetCreatureLabel(target);
 
-        if (TryExecutePotionViaReflection(entry, potion, mePlayer, target))
+        // 使用原生的动作进行药水排队，放弃反射
+        bool isCombatInProgress = CombatManager.Instance?.IsInProgress ?? false;
+        
+        // Potion model is needed; since `potion` could be a raw Model or an Item/Entry wrapper.
+        // We know it inherits from PotionModel ideally. If not, we map `targetId` directly to `UsePotionAction`.
+        if (RunManager.Instance?.ActionQueueSynchronizer != null)
         {
+            // The UsePotionAction requires:
+            // public UsePotionAction(Player player, uint potionIndex, uint? targetId, ulong? targetPlayerId, bool isCombatInProgress)
+            RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new UsePotionAction(
+                mePlayer,
+                (uint)potionIndex,
+                target?.CombatId,
+                target?.Player?.NetId,
+                isCombatInProgress
+            ));
+
             BroadcastInfoLog("combat", $"使用药水: {potionName} -> {targetLabel}");
             return true;
         }
 
-        var enqueued = TryEnqueuePotionAction(entry, potion, mePlayer, target);
-        if (enqueued)
-        {
-            BroadcastInfoLog("combat", $"使用药水: {potionName} -> {targetLabel}");
-        }
-        return enqueued;
+        return false;
     }
 
     private static bool ExecuteCombatEndTurn()
@@ -3202,33 +3129,46 @@ public static class AgentActionExecutor
 
     private static bool TryActivateCardHolder(Node holder)
     {
-        if (holder is NClickableControl clickable && clickable.Visible && clickable.IsEnabled)
+        var playerHand = MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand.Instance;
+        if (playerHand != null && GodotObject.IsInstanceValid(playerHand) && playerHand.IsInsideTree())
+        {
+            if (holder == playerHand || playerHand.IsAncestorOf(holder))
+            {
+                if (InvokeAnyMethod(playerHand, new[] { "OnHolderPressed" }, new object[] { holder }))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (InvokeAnyMethod(holder, new[] { "EmitSignalPressed", "OnMouseReleased", "OnPressed", "Pressed", "Select", "Choose", "Activate", "Click" }))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (holder.EmitSignal("Pressed", Godot.Variant.From(holder)) == Godot.Error.Ok) return true;
+        }
+        catch { }
+
+        try
+        {
+            if (holder.EmitSignal("Pressed") == Godot.Error.Ok) return true;
+        }
+        catch { }
+
+        var hitbox = GetMemberValue(holder, "Hitbox", "_hitbox") as NClickableControl;
+        if (hitbox != null && hitbox.IsEnabled && hitbox.IsVisibleInTree())
+        {
+            hitbox.ForceClick();
+            return true;
+        }
+
+        if (holder is NClickableControl clickable && clickable.IsVisibleInTree() && clickable.IsEnabled)
         {
             clickable.ForceClick();
             return true;
-        }
-
-        if (InvokeAnyMethod(holder, new[] { "ForceClick", "OnPressed", "Pressed", "Select", "Choose" }))
-        {
-            return true;
-        }
-
-        try
-        {
-            holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
-            return true;
-        }
-        catch
-        {
-        }
-
-        try
-        {
-            holder.EmitSignal(NCardHolder.SignalName.Pressed);
-            return true;
-        }
-        catch
-        {
         }
 
         return false;
@@ -3240,9 +3180,8 @@ public static class AgentActionExecutor
         {
             if (root == null || !GodotObject.IsInstanceValid(root) || !root.IsInsideTree()) continue;
 
-            var visibleHolders = FindCardHolders(root)
-                .Where(node => node is not Control control || control.Visible)
-                .ToArray();
+            var visibleHolders = GetActiveCardSelectionHolders(root);
+            if (visibleHolders == null) continue;
 
             if (index < 0 || index >= visibleHolders.Length) continue;
 
@@ -3260,9 +3199,15 @@ public static class AgentActionExecutor
         foreach (var root in new Node?[] { NOverlayStack.Instance, NEventRoom.Instance, NRun.Instance?.GlobalUi, NRun.Instance })
         {
             if (root == null || !GodotObject.IsInstanceValid(root) || !root.IsInsideTree()) continue;
-            if (TryClickButton(root, "SkipButton", "UI/SkipButton", "%SkipButton")) return true;
-            var found = FindFirstInteractiveNodeByName(root, "SkipButton");
+            if (TryClickButton(root, "SkipButton", "UI/SkipButton", "%SkipButton", "CancelButton", "%CancelButton", "Cancel", "%Cancel", "Close", "%Close")) return true;
+            var found = FindFirstInteractiveNodeByName(root, "SkipButton", "CancelButton", "Cancel", "Close", "CloseButton");
             if (found != null) return TryActivateMenuNode(found);
+
+            var validHolders = GetActiveCardSelectionHolders(root);
+            if (validHolders != null && validHolders.Length > 0 && FindCardSelectionSideControl(root, validHolders, preferRight: false) is { } leftmostBackNode)
+            {
+                return TryActivateRegisteredNode(leftmostBackNode);
+            }
         }
         return false;
     }
@@ -3272,9 +3217,29 @@ public static class AgentActionExecutor
         foreach (var root in new Node?[] { NOverlayStack.Instance, NEventRoom.Instance, NRun.Instance?.GlobalUi, NRun.Instance })
         {
             if (root == null || !GodotObject.IsInstanceValid(root) || !root.IsInsideTree()) continue;
-            if (TryClickButton(root, "ConfirmButton", "UI/ConfirmButton", "%ConfirmButton", "ProceedButton", "UI/ProceedButton", "Confirm")) return true;
-            var found = FindFirstInteractiveNodeByName(root, "ConfirmButton", "ProceedButton", "Confirm");
+            if (TryClickButton(root, "ConfirmButton", "UI/ConfirmButton", "%ConfirmButton", "ProceedButton", "UI/ProceedButton", "Confirm", "%Confirm", "SelectModeConfirmButton", "%SelectModeConfirmButton", "_selectModeConfirmButton")) return true;
+            var found = FindFirstInteractiveNodeByName(root, "ConfirmButton", "ProceedButton", "Confirm", "SelectModeConfirmButton", "_selectModeConfirmButton");
             if (found != null) return TryActivateMenuNode(found);
+            
+            var playerHand = MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand.Instance;
+            if (playerHand != null && GodotObject.IsInstanceValid(playerHand) && playerHand.IsInsideTree())
+            {
+                var btn = GetMemberValue(playerHand, "_selectModeConfirmButton", "SelectModeConfirmButton") as NConfirmButton;
+
+                if (InvokeAnyMethod(playerHand, new[] { "OnSelectModeConfirmButtonPressed" }, new object?[] { btn })) return true;
+                
+                if (btn != null && btn.Visible && btn.IsEnabled)
+                {
+                    btn.ForceClick();
+                    return true;
+                }
+            }
+
+            var validHolders = GetActiveCardSelectionHolders(root);
+            if (validHolders != null && validHolders.Length > 0 && FindCardSelectionSideControl(root, validHolders, preferRight: true) is { } rightmostConfirmNode)
+            {
+                return TryActivateRegisteredNode(rightmostConfirmNode);
+            }
         }
         return false;
     }

@@ -122,7 +122,7 @@ def _compact_action_result(result: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "ok": bool(result.get("ok")),
-        "message": "已发送动作，未收到明确结果",
+        "message": "已发送动作，等待游戏响应" if bool(result.get("ok")) else "发送动作超时，此现象正常，通常代表游戏正处于动画播放或回合结算中。切勿无脑重试，请使用 get_state() 或 refresh_state() 等待并检查最新状态！"
     }
 
 
@@ -267,6 +267,11 @@ async def send_action(
     Return shape is intentionally minimal:
     - ok: whether the action succeeded
     - message: success/failure text only
+
+    ⚠️ IMPORTANT ⚠️:
+    If `ok` is false and the message mentions a timeout, DO NOT immediately retry the same command. 
+    It usually means the game is playing a long animation (like turning cards, dealing damage, or ending turn). 
+    You MUST call `get_state` or `refresh_state` to let the game stabilize and check the new state!
 
     The tool does not return refreshed state, action lists, button ids, or
     snapshots. After calling send_action, call get_state again if you need the

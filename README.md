@@ -48,7 +48,7 @@
 1. 克隆本项目：
 
 ```bash
-git clone https://github.com/你的用户名/heokami-sts2-agent-mcp.git
+git clone https://github.com/Ainierheokami/heokami-sts2-agent-mcp
 cd heokami-sts2-agent-mcp
 ```
 

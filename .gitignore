@@ -42,3 +42,9 @@ Thumbs.db
 # 导出相关
 export_presets.cfg
 *.pck
+
+# 日志和快捷方式
+log/
+logs/
+*.log
+*.lnk

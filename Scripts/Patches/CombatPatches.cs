@@ -243,3 +243,7 @@ public static class NCardRewardSelectionScreen_Refresh_Patch
         }
     }
 }
+
+// ====== 升级/变化界面钩子 ======
+// 注意: NDeckUpgradeSelectScreen 和 NDeckTransformSelectScreen 没有 RefreshOptions 方法，
+// 状态推送已由通用的 TryBuildCardSelectionStateFromUi 逻辑处理，无需额外 Patch。
